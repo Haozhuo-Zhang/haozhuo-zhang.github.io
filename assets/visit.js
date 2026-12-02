@@ -5,6 +5,7 @@
   var SHARDS = ["p0", "p1", "p2", "p3", "p4", "p5", "p6", "p7"];
   var CAP = 36;
   var CACHE = "hz-visits-v1";
+  var MATCH_KM = 70;
 
   var state = readCache();
   window.hzVisits = state;
@@ -18,36 +19,41 @@
   }
 
   async function boot() {
-    var loaded = null;
+    var loaded = await readMap();
+    var place = await locate();
+    if (!place || seenToday()) return;
+    if (!loaded) loaded = await readMap();
+    if (!loaded) return;
+
+    var optimistic = apply(cloneShards(loaded), place).shards;
+    state.places = publish(flatten(optimistic));
+    state.latest = latestFrom(place) || state.latest;
+    emit();
+
     try {
-      loaded = await loadShards();
+      var saved = await commit(place);
+      state.places = publish(flatten(saved));
+      var latest = await writeMeta(place);
+      if (latest) state.latest = latest;
+      writeCache();
+      markToday();
+      emit();
+    } catch (err) {
+      state.places = publish(flatten(loaded));
+      emit();
+    }
+  }
+
+  async function readMap() {
+    try {
+      var loaded = await loadShards();
       state.places = publish(flatten(loaded));
       state.latest = await loadMeta();
       writeCache();
       emit();
+      return loaded;
     } catch (err) {
-      loaded = null;
-    }
-
-    var place = await locate();
-    if (!place) return;
-    if (seenToday()) return;
-
-    var base = loaded || shardsFromPublic(state.places);
-    var optimistic = apply(cloneShards(base), place).shards;
-    state.places = publish(flatten(optimistic));
-    state.latest = latestFrom(place);
-    emit();
-
-    markToday();
-    try {
-      var saved = await commit(place);
-      state.places = publish(flatten(saved));
-      state.latest = await writeMeta(place);
-      writeCache();
-      emit();
-    } catch (err) {
-      unmarkToday();
+      return null;
     }
   }
 
@@ -72,10 +78,6 @@
 
   function markToday() {
     try { localStorage.setItem(dedupeKey(), "1"); } catch (err) {}
-  }
-
-  function unmarkToday() {
-    try { localStorage.removeItem(dedupeKey()); } catch (err) {}
   }
 
   function readCache() {
@@ -103,10 +105,10 @@
       el.textContent = "Visits will show up here as red points.";
       return;
     }
-    var visits = places.reduce(function (sum, place) { return sum + place.n; }, 0);
-    var text = count === 1 ? "1 city" : count + " cities";
-    if (visits !== count) text += " · " + (visits === 1 ? "1 visit" : visits + " visits");
-    el.textContent = text;
+    var visits = places.reduce(function (sum, place) { return sum + (Number(place.n) || 0); }, 0);
+    var cities = count === 1 ? "1 city" : count + " cities";
+    var times = visits === 1 ? "1 visit" : visits + " visits";
+    el.textContent = cities + " · " + times;
   }
 
   async function locate() {
@@ -130,22 +132,20 @@
   }
 
   async function commit(place) {
-    var last = null;
     for (var attempt = 0; attempt < 4; attempt++) {
       var before = await loadShards();
       var result = apply(cloneShards(before), place);
       var want = findPoint(flatten(result.shards), place);
+      if (!want) throw new Error("save");
       await Promise.all(result.dirty.map(function (index) {
         return putKey(SHARDS[index], serialize(result.shards[index]));
       }));
       var after = await loadShards();
       var got = findPoint(flatten(after), place);
-      last = after;
-      if (got && want && got.n >= want.n) return after;
-      await sleep(120 * (attempt + 1));
+      if (got && got.n >= want.n) return after;
+      await sleep(200 * (attempt + 1));
     }
-    if (!last) throw new Error("save");
-    return last;
+    throw new Error("save");
   }
 
   function apply(shards, place) {
@@ -153,13 +153,12 @@
     var lng = Math.round(place.lng * 10);
     var day = Math.floor(Date.now() / 86400000);
     var dirty = [];
-    for (var i = 0; i < shards.length; i++) {
-      var hit = shards[i].find(function (point) { return point.lat === lat && point.lng === lng; });
-      if (hit) {
-        hit.n += 1;
-        hit.day = day;
-        return { shards: shards, dirty: [i] };
-      }
+    var nearest = nearestPoint(shards, place);
+    if (nearest) {
+      var hit = shards[nearest.shard][nearest.index];
+      hit.n += 1;
+      hit.day = day;
+      return { shards: shards, dirty: [nearest.shard] };
     }
     var target = 0;
     for (var j = 1; j < shards.length; j++) {
@@ -188,17 +187,53 @@
   }
 
   function findPoint(list, place) {
-    var lat = Math.round(place.lat * 10);
-    var lng = Math.round(place.lng * 10);
+    var best = null;
     for (var i = 0; i < list.length; i++) {
-      if (list[i].lat === lat && list[i].lng === lng) return list[i];
+      var km = distanceKm(place.lat, place.lng, list[i].lat / 10, list[i].lng / 10);
+      if (km > MATCH_KM) continue;
+      if (!best || km < best.km - 0.01 || (Math.abs(km - best.km) <= 0.01 && list[i].n > best.n)) {
+        best = { point: list[i], km: km, n: list[i].n };
+      }
     }
-    return null;
+    return best ? best.point : null;
+  }
+
+  function nearestPoint(shards, place) {
+    var best = null;
+    shards.forEach(function (list, shard) {
+      list.forEach(function (point, index) {
+        var km = distanceKm(place.lat, place.lng, point.lat / 10, point.lng / 10);
+        if (km > MATCH_KM) return;
+        if (!best || km < best.km - 0.01 || (Math.abs(km - best.km) <= 0.01 && point.n > best.n)) {
+          best = { shard: shard, index: index, km: km, n: point.n };
+        }
+      });
+    });
+    return best;
+  }
+
+  function distanceKm(lat1, lng1, lat2, lng2) {
+    var earth = 6371;
+    var p1 = lat1 * Math.PI / 180;
+    var p2 = lat2 * Math.PI / 180;
+    var dLat = (lat2 - lat1) * Math.PI / 180;
+    var dLng = (lng2 - lng1) * Math.PI / 180;
+    var a = Math.sin(dLat / 2) * Math.sin(dLat / 2) + Math.cos(p1) * Math.cos(p2) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+    return 2 * earth * Math.asin(Math.min(1, Math.sqrt(a)));
   }
 
   async function loadShards() {
-    var raw = await Promise.all(SHARDS.map(getKey));
-    if (raw.some(function (value) { return value == null; })) throw new Error("load");
+    var raw = new Array(SHARDS.length);
+    var cursor = 0;
+    async function worker() {
+      while (cursor < SHARDS.length) {
+        var index = cursor++;
+        var value = await getKey(SHARDS[index]);
+        if (value == null) throw new Error("load");
+        raw[index] = value;
+      }
+    }
+    await Promise.all([worker(), worker()]);
     return raw.map(parseShard);
   }
 
@@ -303,22 +338,35 @@
   }
 
   async function getKey(key) {
-    try {
-      var response = await fetch(ROOT + "/GetValue/" + APP + "/" + key, { cache: "no-store" });
-      if (!response.ok) return null;
-      var data = await response.json();
-      return typeof data === "string" ? data : "";
-    } catch (err) {
-      return null;
+    for (var attempt = 0; attempt < 4; attempt++) {
+      try {
+        var response = await fetch(ROOT + "/GetValue/" + APP + "/" + key, { cache: "no-store" });
+        if (response.status === 404) return "";
+        if (!response.ok) throw new Error(String(response.status));
+        var data = await response.json();
+        if (typeof data !== "string") throw new Error("shape");
+        return data;
+      } catch (err) {
+        await sleep(250 * (attempt + 1));
+      }
     }
+    return null;
   }
 
   async function putKey(key, value) {
-    var response = await fetch(
-      ROOT + "/UpdateValue/" + APP + "/" + key + "/" + encodeURIComponent(value),
-      { method: "POST", cache: "no-store" }
-    );
-    if (!response.ok) throw new Error("write");
+    var url = ROOT + "/UpdateValue/" + APP + "/" + key + "/" + encodeURIComponent(value);
+    var last = null;
+    for (var attempt = 0; attempt < 4; attempt++) {
+      try {
+        var response = await fetch(url, { method: "POST", body: "", cache: "no-store" });
+        if (response.ok) return;
+        last = new Error(String(response.status));
+      } catch (err) {
+        last = err;
+      }
+      await sleep(250 * (attempt + 1));
+    }
+    throw last || new Error("write");
   }
 
   async function getJson(url) {
